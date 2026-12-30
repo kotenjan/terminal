@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#101216">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Terminál</title>
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/xterm.css">
+<style>
+* { box-sizing:border-box; margin:0; -webkit-tap-highlight-color:transparent; }
+[hidden] { display:none !important; }
+body { position:fixed; inset:0 0 auto; height:100dvh; display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); background:#101216; color:#f2f3f5; font:16px/1.4 system-ui,sans-serif; }
+#term { position:relative; flex:1; min-height:0; margin:8px 8px 4px; touch-action:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+.xterm .xterm-helper-textarea { caret-color:transparent; } /* jinak iPhone kreslí do kurzoru ještě svůj úzký */
+.xterm .scrollbar { pointer-events:none; }
+#state { padding:8px 16px; background:#1b1f26; color:#ff7a70; font-size:14px; }
+#keys { flex:none; display:grid; grid-template-columns:repeat(7, 1fr); gap:5px; padding:6px 8px calc(6px + env(safe-area-inset-bottom)); border-top:1px solid #262a32; }
+.typing #keys, .own #keys { padding-bottom:6px; }
+/* Vlastní klávesnice: nad tou od iPhonu je vždycky lišta s fajfkou, kterou stránka vypnout nemůže */
+#board { flex:none; padding:2px 4px calc(4px + env(safe-area-inset-bottom)); touch-action:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+#board div { display:flex; }
+#board .nine { padding:0 5%; }
+#board button { position:relative; flex:1 1 0; min-width:0; height:46px; padding:3px 2.5px; border-radius:0; background:none; font:400 21px system-ui; touch-action:none; }
+#board span { display:grid; place-items:center; height:100%; border-radius:7px; background:#2b303a; pointer-events:none; }
+#board .side { flex-grow:1.5; font-size:16px; }
+#board .side span { background:#1b1f26; }
+#board .space { flex-grow:4; }
+#board [aria-pressed=true] span { background:#f2f3f5; color:#101216; }
+#board .down span { background:#4a5160; }
+#board .down:not(.side)::before { content:attr(data-key); position:absolute; z-index:30; left:50%; bottom:100%; width:46px; height:50px; margin-left:-23px; border-radius:10px; background:#4a5160; font-size:30px; line-height:50px; text-align:center; pointer-events:none; }
+button { touch-action:manipulation; height:36px; padding:0; border:0; border-radius:10px; background:#1b1f26; color:inherit; font:600 13.5px system-ui; cursor:pointer; }
+#keys .down { background:#4a5160; }
+button[aria-pressed=true] { background:#f2f3f5; color:#101216; }
+:focus-visible { outline:2px solid #5aa9ff; outline-offset:-2px; }
+/* Označený text: dva úchyty a tlačítko */
+.grip { position:absolute; z-index:20; width:44px; height:44px; margin:-22px 0 0 -22px; touch-action:none; }
+.grip::after { content:""; position:absolute; inset:14px; border-radius:50%; background:#5aa9ff; }
+#copy { position:absolute; z-index:21; padding:0 16px; background:#f2f3f5; color:#101216; box-shadow:0 2px 12px #000a; }
+</style>
+</head>
+<body>
+<div id="state" role="status" hidden>Odpojeno, připojuji znovu…</div>
+<div id="term"><div class="grip" hidden></div><div class="grip" hidden></div><button id="copy" hidden>Kopírovat</button></div>
+<div id="keys" role="toolbar" aria-label="Klávesy"></div>
+<div id="board" role="group" aria-label="Klávesnice" hidden></div>
+<script src="/xterm.js"></script>
+<script src="/fit.js"></script>
+<script src="/unicode11.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const term = new Terminal({
+  fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 13, cursorBlink: true, cursorInactiveStyle: 'block', scrollback: 10000, overviewRuler: {width: 5}, allowProposedApi: true,
+  theme: {background: '#101216', foreground: '#f2f3f5', cursor: '#f2f3f5', overviewRulerBorder: '#101216', selectionBackground: '#2f5f96', selectionInactiveBackground: '#2f5f96',
+    black: '#262a32', red: '#ff7a70', green: '#33b679', yellow: '#f6bf26', blue: '#5aa9ff', magenta: '#b98cff', cyan: '#4fc3c7', white: '#d5d8de',
+    brightBlack: '#989da8', brightRed: '#ff9a92', brightGreen: '#5fd39c', brightYellow: '#ffd65c', brightBlue: '#8cc4ff', brightMagenta: '#d0b0ff', brightCyan: '#80dde0', brightWhite: '#ffffff'},
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.loadAddon(new Unicode11Addon.Unicode11Addon());
+term.unicode.activeVersion = '11'; // smajlíky jsou široké dva znaky, stejně jako v tmuxu
+term.open($('#term'));
+// Na dotazy programů odpovídá tmux. Druhá odpověď odsud by se jim napsala jako text.
+for (const id of [{final: 'c'}, {prefix: '>', final: 'c'}, {final: 'n'}, {prefix: '?', final: 'n'}, {intermediates: '$', final: 'p'}, {prefix: '?', intermediates: '$', final: 'p'}]) term.parser.registerCsiHandler(id, () => true);
+term.parser.registerDcsHandler({intermediates: '$', final: 'q'}, () => true);
+for (const id of [4, 10, 11, 12]) term.parser.registerOscHandler(id, data => data.includes('?'));
+fit.fit();
+
+let ws, ctrl = false;
+const send = (...message) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
+
+const room = () => { const {cols, rows} = fit.proposeDimensions(); return [cols, rows]; }; // kolik se sem vejde znaků
+
+// Celý obsah znovu: po připojení a po změně velikosti. Kdo si čte něco nahoře, zůstane na stejném místě.
+function redraw(cols, rows, data) {
+  const {baseY, viewportY} = term.buffer.active;
+  term.resize(cols, rows);
+  term.write(data, () => { if (viewportY < baseY) term.scrollLines(viewportY - baseY); });
+}
+
+function connect() {
+  const mine = ws = new WebSocket(location.origin.replace('http', 'ws') + '/ws');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { $('#state').hidden = true; send('size', ...room()); };
+  ws.onmessage = e => typeof e.data === 'string' ? redraw(...JSON.parse(e.data)) : term.write(new Uint8Array(e.data));
+  ws.onclose = () => {
+    if (mine !== ws) return;
+    $('#state').hidden = false;
+    setTimeout(() => { if (mine === ws) connect(); }, 1000);
+  };
+}
+connect();
+// Po odemčení telefonu může spojení vypadat živě, i když už není.
+document.onvisibilitychange = () => { if (!document.hidden) { const old = ws; connect(); old.close(); } };
+
+function setCtrl(on) {
+  ctrl = on;
+  $('#ctrl').setAttribute('aria-pressed', on);
+}
+function typed(data) {
+  if (data.length === 1) {
+    data = data.replace(/[‘’‚]/, "'").replace(/[“”„]/, '"'); // iPhone píše oblé uvozovky
+    if (ctrl && /[a-z@\[\\\]^_ ]/i.test(data)) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
+    setCtrl(false);
+  }
+  send('in', data);
+}
+term.onData(typed);
+// Vložený text posílá tmux programu sám, i se značkami, podle kterých pozná vložení od psaní.
+const paste = text => { if (text) { term.scrollToBottom(); send('paste', text); } };
+$('#term').addEventListener('paste', e => { e.preventDefault(); e.stopPropagation(); paste(e.clipboardData.getData('text/plain')); }, true);
+
+// Klávesa pošle znak hned při dotyku: jde psát rychle, oběma palci, a klepnutí se neztratí, když se stránka zrovna hýbe.
+function press(b, action, repeat) {
+  b.onpointerdown = e => {
+    e.preventDefault();
+    let timer = 0;
+    const again = () => { if (!b.isConnected) return; action(); timer = setTimeout(again, 60); };
+    b.classList.add('down');
+    if (repeat) timer = setTimeout(again, 400);
+    const up = u => { if (u.pointerId !== e.pointerId) return; clearTimeout(timer); b.classList.remove('down'); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); };
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+    action();
+  };
+  b.onclick = e => { if (!e.detail) action(); }; // čtečka obrazovky klepne bez dotyku
+}
+const arrow = letter => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + letter;
+for (const [label, action, name] of [
+  ['esc', '\x1b'], ['tab', '\t'], ['ctrl', () => setCtrl(!ctrl)], ['^C', '\x03', 'Přerušit, Ctrl C'], ['-', '-'], ['↑', () => send('in', arrow('A')), 'Nahoru'], ['~', '~'],
+  ['⌨', () => useOwn(!own), 'Přepnout klávesnici terminálu a telefonu'], ['Vložit', () => navigator.clipboard.readText().then(paste, () => {})], ['|', '|'], ['/', '/'], ['←', () => send('in', arrow('D')), 'Doleva'], ['↓', () => send('in', arrow('B')), 'Dolů'], ['→', () => send('in', arrow('C')), 'Doprava'],
+]) {
+  const key = document.createElement('button');
+  key.textContent = label;
+  if (name) key.setAttribute('aria-label', name);
+  if (label === 'ctrl') { key.id = 'ctrl'; key.setAttribute('aria-pressed', false); }
+  key.onmousedown = e => e.preventDefault(); // klávesnice telefonu zůstane otevřená
+  const act = () => { term.scrollToBottom(); typeof action === 'string' ? send('in', action) : action(); };
+  if (label === 'Vložit' || label === '⌨') key.onclick = act; // schránku a klávesnici iPhone povolí až po klepnutí
+  else press(key, act, '↑↓←→'.includes(label));
+  $('#keys').append(key);
+}
+
+// ---- vlastní klávesnice
+const board = $('#board'), LAYERS = {
+  abc: ['qwertzuiop', 'asdfghjkl', 'yxcvbnm'],
+  '#+=': ['!@#$%^&*()', '"\'`:;_=+\\', '[]{}<>?,'],
+  'ěšč': ['ěščřž', 'ýáíéú', 'ůťďňó'],
+};
+let own = true, layer = 'abc', shift = 0; // shift: 1 = jedno písmeno, 2 = napořád
+try { own = localStorage.keyboard !== 'phone'; } catch {}
+function openBoard(on) {
+  board.hidden = !on;
+  document.body.classList.toggle('own', on);
+  if (on) term.blur();
+}
+function useOwn(on) {
+  own = on;
+  try { localStorage.keyboard = on ? 'own' : 'phone'; } catch {}
+  openBoard(on);
+  if (!on) term.focus();
+}
+function tapKey(text) {
+  term.scrollToBottom();
+  unmark();
+  typed(text);
+  const next = layer === 'ěšč' || text === ' ' || text === '\r' ? 'abc' : layer; // háčky a znaky jsou jen na chvíli
+  if (next !== layer || shift === 1) { layer = next; if (shift === 1) shift = 0; drawBoard(); }
+}
+function drawBoard() {
+  const key = (label, action, {cls = '', name, pressed, repeat} = {}) => {
+    const b = document.createElement('button'), face = document.createElement('span');
+    b.className = cls;
+    b.dataset.key = face.textContent = label;
+    b.append(face);
+    b.setAttribute('aria-label', name || label);
+    if (pressed !== undefined) b.setAttribute('aria-pressed', pressed);
+    press(b, action, repeat);
+    return b;
+  };
+  const chars = text => [...text].map(c => { const k = shift ? c.toUpperCase() : c; return key(k, () => tapKey(k)); });
+  const to = name => key(name, () => { layer = layer === name ? 'abc' : name; drawBoard(); }, {cls: 'side', pressed: layer === name, name: name === '#+=' ? 'Další znaky' : 'Písmena s háčky a čárkami'});
+  const [one, two, three] = LAYERS[layer], side = {cls: 'side'};
+  const rows = [chars('1234567890'), chars(one), chars(two),
+    [key(shift === 2 ? '⇪' : '⇧', () => { shift = (shift + 1) % 3; drawBoard(); }, {...side, name: 'Velká písmena', pressed: shift > 0}), ...chars(three), key('⌫', () => tapKey('\x7f'), {...side, name: 'Smazat', repeat: true})],
+    [key('⌄', () => openBoard(false), {...side, name: 'Schovat klávesnici'}), to('#+='), to('ěšč'), key(' ', () => tapKey(' '), {cls: 'side space', name: 'Mezera', repeat: true}), key('.', () => tapKey('.')), key('↵', () => tapKey('\r'), {...side, name: 'Enter'})]];
+  board.replaceChildren(...rows.map((keys, i) => { const row = document.createElement('div'); if (i === 2 && keys.length === 9) row.className = 'nine'; row.append(...keys); return row; }));
+}
+drawBoard();
+board.addEventListener('touchstart', e => e.preventDefault(), {passive: false}); // žádná lupa ani přiblížení dvojím klepnutím
+
+// ---- prsty: tažení posouvá, podržení označí slovo a dalším tažením víc textu
+const box = $('#term'), grips = [...document.querySelectorAll('.grip')], copy = $('#copy');
+const grid = () => {
+  const r = box.querySelector('.xterm-screen').getBoundingClientRect();
+  return {left: r.left, top: r.top, w: r.width / term.cols, h: r.height / term.rows};
+};
+const index = (col, row) => row * term.cols + col; // místo v celém textu včetně toho, co odjelo nahoru
+function under(x, y) {
+  const g = grid(), clamp = (v, max) => Math.max(0, Math.min(max, Math.floor(v)));
+  return index(clamp((x - g.left) / g.w, term.cols - 1), term.buffer.active.viewportY + clamp((y - g.top) / g.h, term.rows - 1));
+}
+const filled = i => {
+  const cell = term.buffer.active.getLine(Math.floor(i / term.cols))?.getCell(i % term.cols);
+  return !!cell && (cell.getWidth() === 0 || cell.getChars().trim() !== ''); // šířka 0 je druhá půlka širokého znaku
+};
+// Slovo pod prstem, i když pokračuje na dalším řádku, třeba dlouhá adresa
+function word(at) {
+  const starts = i => i % term.cols === 0 && !term.buffer.active.getLine(i / term.cols)?.isWrapped;
+  let from = at, to = at;
+  if (!filled(at)) return [at, at];
+  while (!starts(from) && filled(from - 1)) from--;
+  while (!starts(to + 1) && filled(to + 1)) to++;
+  return [from, to];
+}
+
+let marked = null; // [první, poslední] označený znak
+function mark(a, b) {
+  marked = [Math.min(a, b), Math.max(a, b)];
+  term.select(marked[0] % term.cols, Math.floor(marked[0] / term.cols), marked[1] - marked[0] + 1);
+  place();
+}
+function unmark() { marked = null; term.clearSelection(); place(); }
+function place() {
+  if (marked && !term.hasSelection()) marked = null; // zmizelo psaním nebo překreslením
+  copy.hidden = !marked || touch?.moving === 'mark';
+  grips.forEach(g => g.hidden = !marked);
+  if (!marked) return;
+  const g = grid(), b = box.getBoundingClientRect(), ends = marked.map((i, k) => ({x: g.left - b.left + (i % term.cols + k) * g.w, y: g.top - b.top + (Math.floor(i / term.cols) - term.buffer.active.viewportY + k) * g.h}));
+  ends.forEach((p, k) => { grips[k].hidden = p.y < -1 || p.y > box.clientHeight + 1; grips[k].style.left = p.x + 'px'; grips[k].style.top = p.y + (k ? 7 : -7) + 'px'; });
+  const above = ends[0].y - 58, below = ends[1].y + 22;
+  copy.style.top = (above >= 0 ? above : below + 36 <= box.clientHeight ? below : (box.clientHeight - 36) / 2) + 'px';
+  copy.style.left = Math.max(0, Math.min(box.clientWidth - copy.offsetWidth, (ends[0].x + ends[1].x - copy.offsetWidth) / 2)) + 'px';
+}
+term.onRender(place);
+term.onSelectionChange(place);
+copy.onmousedown = e => e.preventDefault(); // klávesnice zůstane, jak je
+copy.onclick = async () => {
+  try { await navigator.clipboard.writeText(term.getSelection()); copy.textContent = 'Zkopírováno'; } catch { copy.textContent = 'Nejde to'; }
+  setTimeout(() => { copy.textContent = 'Kopírovat'; unmark(); }, 700);
+};
+
+// Posun o řádky. Programy přes celou obrazovku si posouvají samy: kolečkem myši, nebo šipkami.
+function scroll(lines) {
+  if (term.modes.mouseTrackingMode !== 'none') send('in', `\x1b[<${lines < 0 ? 64 : 65};1;1M`.repeat(Math.ceil(Math.abs(lines) / 3)));
+  else if (term.buffer.active.type === 'alternate') send('in', arrow(lines < 0 ? 'A' : 'B').repeat(Math.abs(lines)));
+  else term.scrollLines(lines);
+}
+let touch = null, glide = 0;
+function drag(dy) { // dy v bodech; zbytek menší než řádek počká na příští pohyb
+  touch.rest += dy;
+  const lines = Math.trunc(touch.rest / touch.h);
+  if (lines) { touch.rest -= lines * touch.h; scroll(lines); }
+}
+function extend() { // označit od pevného konce k prstu
+  const at = under(touch.x + touch.dx, touch.y + touch.dy), [from, to] = touch.fixed;
+  mark(at < from ? at : from, at > to ? at : to);
+}
+function edge() { // prst u okraje: text se posouvá a označování pokračuje
+  const t = touch, b = box.getBoundingClientRect();
+  if (t?.moving !== 'mark') return;
+  const way = t.y < b.top + 16 ? -1 : t.y > b.bottom - 16 ? 1 : 0;
+  if (way && t.moved) { term.scrollLines(way); extend(); }
+  t.timer = setTimeout(edge, 60);
+}
+function start(e) {
+  cancelAnimationFrame(glide);
+  if (touch) clearTimeout(touch.timer);
+  if (e.target === copy || e.touches.length > 1) { touch = null; return; }
+  const {clientX: x, clientY: y} = e.touches[0], grip = grips.indexOf(e.target), gliding = !!glide;
+  glide = 0;
+  touch = {x, y, x0: x, y0: y, dx: 0, dy: 0, h: grid().h, rest: 0, speed: 0, time: e.timeStamp, moving: gliding ? 'stop' : ''};
+  if (grip >= 0) {
+    const g = grid(), i = marked[grip], other = marked[1 - grip];
+    e.preventDefault();
+    Object.assign(touch, {moving: 'mark', moved: true, fixed: [other, other], // úchyt drží stejně daleko od prstu, aby prst nezakrýval znak
+      dx: g.left + (i % term.cols + .5) * g.w - x, dy: g.top + (Math.floor(i / term.cols) - term.buffer.active.viewportY + .5) * g.h - y});
+    edge();
+    place();
+  } else touch.timer = setTimeout(() => {
+    touch.moving = 'mark';
+    touch.fixed = word(under(x, y));
+    mark(...touch.fixed);
+    edge();
+  }, 380);
+}
+function move(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!touch) return;
+  const {clientX: x, clientY: y} = e.touches[0], dy = touch.y - y, dt = Math.max(1, e.timeStamp - touch.time);
+  Object.assign(touch, {x, y, time: e.timeStamp});
+  const far = Math.hypot(x - touch.x0, y - touch.y0) > 8;
+  if (touch.moving === 'mark') {
+    touch.moved ||= far;
+    if (touch.moved) extend();
+    return;
+  }
+  if (touch.moving !== 'scroll') {
+    if (!far) { touch.rest += dy; return; }
+    clearTimeout(touch.timer);
+    touch.moving = 'scroll';
+  }
+  touch.speed = touch.speed * .6 + dy / dt * .4;
+  drag(dy);
+}
+function end(e) {
+  if (!touch) return;
+  const t = touch;
+  clearTimeout(t.timer);
+  if (t.moving || marked) e.preventDefault(); // jinak by z toho bylo klepnutí a to otevírá klávesnici
+  if (t.moving === '' && marked) unmark();
+  else if (t.moving === '' && own) { // klepnutí otevře klávesnici; programům s myší se pošle i jako kliknutí
+    e.preventDefault();
+    if (term.modes.mouseTrackingMode !== 'none') {
+      const at = under(t.x, t.y), spot = `0;${at % term.cols + 1};${Math.floor(at / term.cols) - term.buffer.active.viewportY + 1}`;
+      send('in', `\x1b[<${spot}M\x1b[<${spot}m`);
+    }
+    openBoard(true);
+  }
+  if (t.moving === 'scroll' && e.timeStamp - t.time < 60 && Math.abs(t.speed) > .1) {
+    let last = performance.now();
+    glide = requestAnimationFrame(function step(now) { // setrvačnost
+      const dt = Math.min(50, Math.max(0, now - last));
+      last = now;
+      t.speed *= .998 ** dt;
+      drag(t.speed * dt);
+      glide = Math.abs(t.speed) > .02 ? requestAnimationFrame(step) : 0;
+    });
+  } else touch = null;
+  place();
+}
+box.addEventListener('touchstart', start, {capture: true, passive: false});
+box.addEventListener('touchmove', move, {capture: true, passive: false});
+box.addEventListener('touchend', end, {capture: true, passive: false});
+box.addEventListener('touchcancel', () => { if (touch) clearTimeout(touch.timer); touch = null; place(); }, {capture: true});
+box.addEventListener('contextmenu', e => { if (touch) e.preventDefault(); });
+
+// iOS stránku pod klávesnicí nezmenší, výšku je potřeba nastavit.
+const view = window.visualViewport;
+function layout() {
+  document.body.style.height = view.height + 'px';
+  document.body.classList.toggle('typing', view.height < window.innerHeight - 100);
+  window.scrollTo(0, 0);
+}
+view.onresize = view.onscroll = layout;
+layout();
+let resizing;
+new ResizeObserver(() => { clearTimeout(resizing); resizing = setTimeout(() => { const [cols, rows] = room(); if (cols !== term.cols || rows !== term.rows) send('size', cols, rows); }, 80); }).observe(box);
+if (!matchMedia('(pointer: coarse)').matches) term.focus();
+</script>
+</body>
+</html>
